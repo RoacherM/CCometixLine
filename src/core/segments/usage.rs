@@ -1,14 +1,14 @@
 use super::{Segment, SegmentData};
 use crate::config::{InputData, SegmentId};
 use crate::utils::credentials;
-use chrono::{DateTime, Datelike, Duration, Local, Timelike, Utc};
+use chrono::{DateTime, Duration, Local, Timelike, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 #[derive(Debug, Deserialize)]
 struct ApiUsageResponse {
-    five_hour: UsagePeriod,
-    seven_day: UsagePeriod,
+    five_hour: Option<UsagePeriod>,
+    seven_day: Option<UsagePeriod>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -19,9 +19,10 @@ struct UsagePeriod {
 
 #[derive(Debug, Serialize, Deserialize)]
 struct ApiUsageCache {
-    five_hour_utilization: f64,
-    seven_day_utilization: f64,
-    resets_at: Option<String>,
+    five_hour_utilization: Option<f64>,
+    seven_day_utilization: Option<f64>,
+    five_hour_resets_at: Option<String>,
+    seven_day_resets_at: Option<String>,
     cached_at: String,
 }
 
@@ -33,9 +34,8 @@ impl UsageSegment {
         Self
     }
 
-    fn get_circle_icon(utilization: f64) -> String {
-        let percent = (utilization * 100.0) as u8;
-        match percent {
+    fn get_circle_icon(utilization_pct: f64) -> String {
+        match utilization_pct as u8 {
             0..=12 => "\u{f0a9e}".to_string(),  // circle_slice_1
             13..=25 => "\u{f0a9f}".to_string(), // circle_slice_2
             26..=37 => "\u{f0aa0}".to_string(), // circle_slice_3
@@ -43,26 +43,60 @@ impl UsageSegment {
             51..=62 => "\u{f0aa2}".to_string(), // circle_slice_5
             63..=75 => "\u{f0aa3}".to_string(), // circle_slice_6
             76..=87 => "\u{f0aa4}".to_string(), // circle_slice_7
-            _ => "\u{f0aa5}".to_string(),       // circle_slice_8
+            _ => "\u{f0aa5}".to_string(),        // circle_slice_8
         }
     }
 
-    fn format_reset_time(reset_time_str: Option<&str>) -> String {
-        if let Some(time_str) = reset_time_str {
-            if let Ok(dt) = DateTime::parse_from_rfc3339(time_str) {
-                let mut local_dt = dt.with_timezone(&Local);
-                if local_dt.minute() > 45 {
-                    local_dt += Duration::hours(1);
-                }
-                return format!(
-                    "{}-{}-{}",
-                    local_dt.month(),
-                    local_dt.day(),
-                    local_dt.hour()
-                );
-            }
+    /// Format reset time as a short, human-friendly label.
+    /// For 5-hour windows: "→4am", "→11pm"
+    /// For 7-day windows: "→thu,2pm"
+    fn format_5h_reset(reset_time_str: &str) -> Option<String> {
+        let dt = DateTime::parse_from_rfc3339(reset_time_str).ok()?;
+        let mut local_dt = dt.with_timezone(&Local);
+        // Round to nearest hour
+        if local_dt.minute() > 30 {
+            local_dt += Duration::hours(1);
         }
-        "?".to_string()
+        let hour = local_dt.hour();
+        let (h12, ampm) = if hour == 0 {
+            (12, "am")
+        } else if hour < 12 {
+            (hour, "am")
+        } else if hour == 12 {
+            (12, "pm")
+        } else {
+            (hour - 12, "pm")
+        };
+        Some(format!("→{}{}", h12, ampm))
+    }
+
+    fn format_7d_reset(reset_time_str: &str) -> Option<String> {
+        let dt = DateTime::parse_from_rfc3339(reset_time_str).ok()?;
+        let mut local_dt = dt.with_timezone(&Local);
+        if local_dt.minute() > 30 {
+            local_dt += Duration::hours(1);
+        }
+        let weekday = local_dt.format("%a").to_string().to_lowercase();
+        let hour = local_dt.hour();
+        let (h12, ampm) = if hour == 0 {
+            (12, "am")
+        } else if hour < 12 {
+            (hour, "am")
+        } else if hour == 12 {
+            (12, "pm")
+        } else {
+            (hour - 12, "pm")
+        };
+        Some(format!("→{},{}{}", weekday, h12, ampm))
+    }
+
+    /// Check if a reset time is still in the future (window is active).
+    fn is_window_active(reset_time_str: &str) -> bool {
+        if let Ok(dt) = DateTime::parse_from_rfc3339(reset_time_str) {
+            dt > Utc::now()
+        } else {
+            false
+        }
     }
 
     fn get_cache_path() -> Option<std::path::PathBuf> {
@@ -79,7 +113,6 @@ impl UsageSegment {
         if !cache_path.exists() {
             return None;
         }
-
         let content = std::fs::read_to_string(&cache_path).ok()?;
         serde_json::from_str(&content).ok()
     }
@@ -92,6 +125,12 @@ impl UsageSegment {
             if let Ok(json) = serde_json::to_string_pretty(cache) {
                 let _ = std::fs::write(&cache_path, json);
             }
+        }
+    }
+
+    fn delete_cache(&self) {
+        if let Some(cache_path) = Self::get_cache_path() {
+            let _ = std::fs::remove_file(&cache_path);
         }
     }
 
@@ -134,7 +173,6 @@ impl UsageSegment {
         let content = std::fs::read_to_string(&settings_path).ok()?;
         let settings: serde_json::Value = serde_json::from_str(&content).ok()?;
 
-        // Try HTTPS_PROXY first, then HTTP_PROXY
         settings
             .get("env")?
             .get("HTTPS_PROXY")
@@ -154,7 +192,6 @@ impl UsageSegment {
 
         let mut agent_builder = ureq::AgentBuilder::new();
 
-        // Configure proxy from Claude settings if available
         if let Some(proxy_url) = Self::get_proxy_from_settings() {
             if let Ok(proxy) = ureq::Proxy::new(&proxy_url) {
                 agent_builder = agent_builder.proxy(proxy);
@@ -184,7 +221,6 @@ impl Segment for UsageSegment {
     fn collect(&self, _input: &InputData) -> Option<SegmentData> {
         let token = credentials::get_oauth_token()?;
 
-        // Load config from file to get segment options
         let config = crate::config::Config::load().ok()?;
         let segment_config = config.segments.iter().find(|s| s.id == SegmentId::Usage);
 
@@ -209,62 +245,109 @@ impl Segment for UsageSegment {
             .map(|cache| self.is_cache_valid(cache, cache_duration))
             .unwrap_or(false);
 
-        let (five_hour_util, seven_day_util, resets_at) = if use_cached {
-            let cache = cached_data.unwrap();
-            (
-                cache.five_hour_utilization,
-                cache.seven_day_utilization,
-                cache.resets_at,
-            )
+        let cache = if use_cached {
+            cached_data.unwrap()
         } else {
             match self.fetch_api_usage(api_base_url, &token, timeout) {
                 Some(response) => {
-                    let cache = ApiUsageCache {
-                        five_hour_utilization: response.five_hour.utilization,
-                        seven_day_utilization: response.seven_day.utilization,
-                        resets_at: response.seven_day.resets_at.clone(),
+                    let new_cache = ApiUsageCache {
+                        five_hour_utilization: response.five_hour.as_ref().map(|p| p.utilization),
+                        seven_day_utilization: response.seven_day.as_ref().map(|p| p.utilization),
+                        five_hour_resets_at: response
+                            .five_hour
+                            .as_ref()
+                            .and_then(|p| p.resets_at.clone()),
+                        seven_day_resets_at: response
+                            .seven_day
+                            .as_ref()
+                            .and_then(|p| p.resets_at.clone()),
                         cached_at: Utc::now().to_rfc3339(),
                     };
-                    self.save_cache(&cache);
-                    (
-                        response.five_hour.utilization,
-                        response.seven_day.utilization,
-                        response.seven_day.resets_at,
-                    )
+                    self.save_cache(&new_cache);
+                    new_cache
                 }
                 None => {
-                    if let Some(cache) = cached_data {
-                        (
-                            cache.five_hour_utilization,
-                            cache.seven_day_utilization,
-                            cache.resets_at,
-                        )
-                    } else {
-                        return None;
-                    }
+                    // API failed, fall back to cached data
+                    cached_data?
                 }
             }
         };
 
-        let dynamic_icon = Self::get_circle_icon(seven_day_util / 100.0);
-        let five_hour_percent = five_hour_util.round() as u8;
-        let primary = format!("{}%", five_hour_percent);
-        let secondary = format!("· {}", Self::format_reset_time(resets_at.as_deref()));
+        // Check if windows are expired and clean up stale data
+        let five_hour_active = cache
+            .five_hour_resets_at
+            .as_deref()
+            .map(Self::is_window_active)
+            .unwrap_or(false);
+
+        let seven_day_active = cache
+            .seven_day_resets_at
+            .as_deref()
+            .map(Self::is_window_active)
+            .unwrap_or(false);
+
+        // If all windows are expired and we used cached data, delete stale cache
+        if !five_hour_active && !seven_day_active && use_cached {
+            self.delete_cache();
+        }
+
+        // Build display parts
+        let mut parts = Vec::new();
+
+        // 5-hour utilization
+        if let Some(util) = cache.five_hour_utilization {
+            if five_hour_active {
+                let pct = util.round() as u8;
+                let reset_label = cache
+                    .five_hour_resets_at
+                    .as_deref()
+                    .and_then(Self::format_5h_reset)
+                    .unwrap_or_default();
+                parts.push(format!("5h{} {}%", reset_label, pct));
+            }
+        }
+
+        // 7-day utilization
+        if let Some(util) = cache.seven_day_utilization {
+            if seven_day_active {
+                let pct = util.round() as u8;
+                let reset_label = cache
+                    .seven_day_resets_at
+                    .as_deref()
+                    .and_then(Self::format_7d_reset)
+                    .unwrap_or_default();
+                parts.push(format!("7d{} {}%", reset_label, pct));
+            }
+        }
+
+        if parts.is_empty() {
+            return None;
+        }
+
+        let primary = parts.join(" · ");
+
+        // Dynamic icon based on the most relevant active utilization
+        let icon_pct = if five_hour_active {
+            cache.five_hour_utilization.unwrap_or(0.0)
+        } else if seven_day_active {
+            cache.seven_day_utilization.unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        let dynamic_icon = Self::get_circle_icon(icon_pct);
 
         let mut metadata = HashMap::new();
         metadata.insert("dynamic_icon".to_string(), dynamic_icon);
-        metadata.insert(
-            "five_hour_utilization".to_string(),
-            five_hour_util.to_string(),
-        );
-        metadata.insert(
-            "seven_day_utilization".to_string(),
-            seven_day_util.to_string(),
-        );
+        if let Some(u) = cache.five_hour_utilization {
+            metadata.insert("five_hour_utilization".to_string(), u.to_string());
+        }
+        if let Some(u) = cache.seven_day_utilization {
+            metadata.insert("seven_day_utilization".to_string(), u.to_string());
+        }
 
         Some(SegmentData {
             primary,
-            secondary,
+            secondary: String::new(),
             metadata,
         })
     }
